@@ -95,6 +95,12 @@ for name in xray-core sing-box geoview v2ray-plugin; do
   fi
 done
 echo "golang: GO_DEFAULT_VERSION set to $go_max (>= xray-core go.mod 1.27 requirement)"
+# 输出给 workflow：toolchain 缓存 key 含 Go 版本、verify 断言 cached
+# host Go 版本一致，防恢复到切换 GO_DEFAULT_VERSION 前的旧 hostpkg。
+echo "$go_max" > "$META_DIR/go-version.txt"
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  echo "go_version=$go_max" >> "$GITHUB_OUTPUT"
+fi
 
 # --- 3. Inject packages ---
 mkdir -p package/passwall2

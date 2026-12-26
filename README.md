@@ -39,6 +39,14 @@
   但已带 golang1.27 包，prepare 把默认值切到 feed 最高 golang1.x 并断言
   >= 1.27（immortalwrt packages master 已同样切到 1.27），不降级内核、
   只编一份 host Go。
+- toolchain 缓存（Silva 要求）：staging host/hostpkg/toolchain-* +
+  build_dir host/hostpkg/toolchain-*（含 stamp/.built）整存，key 绑
+  源码 SHA + Go 版本 + config/feeds/prepare hash，无 restore-keys
+  模糊匹配；命中后 verify（gcc 能跑、host Go 版本一致、tools stamp
+  存在，tc_stamp 只诊断不硬卡——kdae 版曾因此每轮回退）通过才跳过
+  tools/toolchain 步，失败丢弃回退冷编。toolchain 步顺带预编
+  golang/host 进 hostpkg。加缓存的这轮只保存、下一轮才命中省约
+  36 分钟；缓存约 1.5–2.5GB，注意与 dl/ccache 的 10GB 上限挤兑。
 
 ## 体积估算与 G7615 104MiB 风险
 

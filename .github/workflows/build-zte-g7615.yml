@@ -278,9 +278,43 @@ jobs:
             openwrt/dl
           key: ccache-dl-zte-g7615-${{ github.run_id }}
 
-      # 先单独编双内核 + PassWall2 本体 fail-fast（借鉴 daed 先编经验）：
+      # 先编内核，再编双内核（run #2 教训）：sing-box 的依赖链会拉起
+      # kmod 类包（package/kernel/gpio-button-hotplug），kmod 编译需要
+      # build_dir/.../linux-*/.config，内核没编时直接
+      # "No rule to make target .../linux-7.3.10/.config"。
+      # target/linux/prepare 不生成 .config、target/linux/configure 不是
+      # 有效 target（honk 版已验证）；直接 target/linux/compile，
+      # world 本来也要编内核，不额外耗时。PassWall2 不需要 BTF，
+      # 这里只断言 .config 存在，不查 BPF/BTF 符号。
+      - name: Compile kernel first (kmod deps need linux .config)
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! make target/linux/compile -j"$(nproc)"; then
+            echo "::error::kernel compile failed; log tails below"
+            for f in logs/target/linux/compile.txt \
+                     logs/target/linux/install.txt; do
+              if [ -f "$f" ]; then
+                echo "--- tail $f ---"
+                tail -n 100 "$f" || true
+              fi
+            done
+            find logs/target -name '*.txt' 2>/dev/null | head -n 20 || true
+            exit 1
+          fi
+          kconfig="$(find build_dir -path '*/linux-*/linux-*/.config' \
+            -not -path '*toolchain*' -type f 2>/dev/null | head -n1 || true)"
+          if [ -z "$kconfig" ]; then
+            echo "::error::linux .config not found after target/linux/compile"
+            find build_dir -maxdepth 4 -name '.config' 2>/dev/null | head -n 20 || true
+            exit 1
+          fi
+          echo "kernel .config: $kconfig"
+          df -h /
+
+      # 再单独编双内核 + PassWall2 本体 fail-fast（借鉴 daed 先编经验）：
       # Go 版本/上游源码问题在这里暴露，别等 world 编到最后才发现。
-      # PassWall2 不需要 BTF，不单独编内核验证。
       - name: Compile Xray + sing-box + PassWall2 first (fail fast)
         working-directory: openwrt
         shell: bash

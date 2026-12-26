@@ -26,9 +26,11 @@ done
 # PassWall2 本体 + 注入的依赖包定义必须齐全。注入清单与 config 种子对应：
 # 双内核 xray-core/sing-box、chinadns-ng（nftables 透明代理 select）、
 # geoview/tcping/v2ray-geodata（LUCI_DEPENDS 硬依赖）、可选组件
-# shadowsocks-rust/shadowsocksr-libev/simple-obfs/v2ray-plugin。
+# shadowsocksr-libev/simple-obfs/v2ray-plugin。
+# shadowsocks-rust 不注入（run #3 教训）：SS-Rust 客户端已关，它拉
+# rust/host 现场编 Rust 工具链且在 world 失败；SS 走 Xray/sing-box。
 # haproxy、lyaml 不在 passwall-packages 仓库里，走 ZWRT feeds（见第 3 步断言）。
-INJECT_PKGS="chinadns-ng geoview shadowsocks-rust shadowsocksr-libev \
+INJECT_PKGS="chinadns-ng geoview shadowsocksr-libev \
 simple-obfs sing-box tcping v2ray-geodata v2ray-plugin xray-core"
 test -f "$PASSWALL2_SRC/luci-app-passwall2/Makefile"
 for name in $INJECT_PKGS; do
@@ -160,7 +162,6 @@ for sym in \
   CONFIG_PACKAGE_v2ray-geosite \
   CONFIG_PACKAGE_tcping \
   CONFIG_PACKAGE_haproxy \
-  CONFIG_PACKAGE_shadowsocks-rust-sslocal \
   CONFIG_PACKAGE_shadowsocksr-libev-ssr-local \
   CONFIG_PACKAGE_simple-obfs-client \
   CONFIG_PACKAGE_v2ray-plugin \
@@ -175,14 +176,26 @@ do
 done
 
 # 不要 honk/daed/mihomo，也不要 iptables 透明代理那一套（体积+冲突）。
+# SS-Rust 客户端/服务端也不要（run #3：rust/host 在 world 编译失败；
+# 上游 aarch64 默认开客户端，种子显式关，这里断言没被默认带回来）。
 for sym in CONFIG_PACKAGE_honk CONFIG_PACKAGE_luci-app-honk \
            CONFIG_PACKAGE_dae CONFIG_PACKAGE_daed CONFIG_PACKAGE_mihomo \
-           CONFIG_PACKAGE_luci-app-passwall2_Iptables_Transparent_Proxy; do
+           CONFIG_PACKAGE_luci-app-passwall2_Iptables_Transparent_Proxy \
+           CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client \
+           CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Server \
+           CONFIG_PACKAGE_shadowsocks-rust-sslocal \
+           CONFIG_PACKAGE_shadowsocks-rust-ssserver; do
   if grep -qx "${sym}=y" .config; then
     echo "::error::${sym}=y must not be in a PassWall2 build; remove it from the config seed/defaults."
     fail=1
   fi
 done
+
+if grep -qE '^CONFIG_PACKAGE_shadowsocks-rust-[a-z]+=' .config; then
+  echo "::error::a shadowsocks-rust package is selected; it pulls rust/host (run #3 world failure). SS nodes run on Xray/sing-box."
+  grep -E '^CONFIG_PACKAGE_shadowsocks-rust-' .config || true
+  fail=1
+fi
 
 # 冲突对三对，prepare 阶段断言（defconfig 不报错，rootfs 组装 apk 才爆）：
 # firewall4/fw3（uci-firewall）、ip-full/ip-tiny（ip）、

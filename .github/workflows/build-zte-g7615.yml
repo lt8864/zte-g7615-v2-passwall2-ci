@@ -145,24 +145,28 @@ jobs:
           ccache --set-config=compression=true
           ccache -z || true
 
-      # ccache/dl 缓存前缀与 honk 版共用 ccache-dl-zte-g7615-：同一 ZWRT
-      # 源码与 toolchain，命中可省约 1 小时。save/restore 前缀必须一致。
+      # ccache/dl 分开存取（run #3 核查教训）：actions/cache 的版本是
+      # 路径集合的 hash，save 存 [.ccache, dl]、restore 只取 [.ccache]
+      # 或 [dl] 时版本不一致，restore-keys 前缀再对也永远 miss——
+      # run #1-#3 每轮 dl/ccache 都冷启动就是这个原因（ccache 本身在
+      # 工作，run #3 step21 实测 openwrt/.ccache 790M）。save 与
+      # restore 的 path 必须逐字相同。缓存按仓库隔离，与 honk 版仓库
+      # 不共享，不要再写共用前缀的注释。
       - name: Cache OpenWrt downloads (dl)
         uses: actions/cache/restore@v4
         with:
           path: openwrt/dl
-          key: dl-zwrt-passwall2-${{ inputs.source_ref }}-${{ hashFiles('openwrt/feeds.conf.default', 'passwall2-src/luci-app-passwall2/Makefile', 'passwall-packages/xray-core/Makefile', 'passwall-packages/sing-box/Makefile') }}
+          key: dl-zwrt-passwall2-${{ github.run_id }}
           restore-keys: |
-            dl-zwrt-
+            dl-zwrt-passwall2-
 
       - name: Cache ccache
         uses: actions/cache/restore@v4
         with:
           path: openwrt/.ccache
-          key: ccache-dl-zte-g7615-${{ github.run_id }}
+          key: ccache-zte-passwall2-${{ github.run_id }}
           restore-keys: |
-            ccache-dl-zte-g7615-
-            ccache-zte-g7615-
+            ccache-zte-passwall2-
 
       - name: Re-apply ccache limits after restore
         shell: bash
@@ -198,11 +202,13 @@ jobs:
       # 只保存、下一轮才命中省时。
       # 缓存清单：staging 产物 + build_dir 的 stamp/.built 一起存，
       # 只存产物不存 stamp，make 仍会逐个重编 host 包。
-      # key 精确绑定源码 SHA + Go 版本 + config/feeds/prepare hash：
-      # prepare 会切 GO_DEFAULT_VERSION（1.26->1.27），host Go 在
-      # hostpkg 里，key 不含 Go 版本/prepare 就可能恢复到旧 1.26
-      # hostpkg，xray 编译步才爆。不设 restore-keys 模糊匹配：
-      # toolchain 与源码强绑定，宁可冷编不要旧 toolchain 配新源码。
+      # key 绑定源码 SHA + Go 版本：prepare 切 GO_DEFAULT_VERSION
+      # （1.26->1.27）的影响由 Go 版本段捕获，feeds.conf.default 在
+      # 源码树内由 SHA 捕获；config 种子/prepare 断言改动不改变
+      # toolchain，不进 key——否则每次改断言都冷编 36 分钟（run #3
+      # 已存缓存，run #4 改 config 去 SS-Rust 后仍应命中）。
+      # restore-keys 只放宽到同 SHA+同 Go 版本的前缀（兼容旧版带
+      # hash 后缀的 key），verify 断言兜底，坏缓存回退冷编。
       # 前提：staging 内有绝对路径引用，runner 路径每轮固定
       # /home/runner/work/<repo>/<repo> 才可复用；换仓库名/自托管
       # runner 时 verify 断言失败回退冷编，不杀构建。
@@ -219,7 +225,9 @@ jobs:
             openwrt/build_dir/host
             openwrt/build_dir/hostpkg
             openwrt/build_dir/toolchain-*
-          key: toolchain-zte-passwall2-${{ steps.resolve.outputs.source_sha }}-go${{ steps.prepare.outputs.go_version }}-${{ hashFiles('ci/config/zte-g7615-g7615v2.config', 'openwrt/feeds.conf.default', 'ci/scripts/prepare.sh') }}
+          key: toolchain-zte-passwall2-${{ steps.resolve.outputs.source_sha }}-go${{ steps.prepare.outputs.go_version }}
+          restore-keys: |
+            toolchain-zte-passwall2-${{ steps.resolve.outputs.source_sha }}-go${{ steps.prepare.outputs.go_version }}-
 
       - name: Verify restored toolchain (fallback to cold build if bad)
         id: toolchain-verify
@@ -265,18 +273,25 @@ jobs:
             openwrt/build_dir/host
             openwrt/build_dir/hostpkg
             openwrt/build_dir/toolchain-*
-          key: toolchain-zte-passwall2-${{ steps.resolve.outputs.source_sha }}-go${{ steps.prepare.outputs.go_version }}-${{ hashFiles('ci/config/zte-g7615-g7615v2.config', 'openwrt/feeds.conf.default', 'ci/scripts/prepare.sh') }}
+          key: toolchain-zte-passwall2-${{ steps.resolve.outputs.source_sha }}-go${{ steps.prepare.outputs.go_version }}
 
       # actions/cache 的 post 保存步在 job 失败时会被跳过，导致 ccache/dl
       # 每轮都冷启动。改 restore/save 分离 + always 保存。
-      - name: Save ccache and dl caches (even on later failure)
+      - name: Save ccache cache (even on later failure)
         if: always()
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: |
-            openwrt/.ccache
-            openwrt/dl
-          key: ccache-dl-zte-g7615-${{ github.run_id }}
+          path: openwrt/.ccache
+          key: ccache-zte-passwall2-${{ github.run_id }}
+
+      - name: Save dl cache (even on later failure)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: openwrt/dl
+          key: dl-zwrt-passwall2-${{ github.run_id }}
 
       # 先编内核，再编双内核（run #2 教训）：sing-box 的依赖链会拉起
       # kmod 类包（package/kernel/gpio-button-hotplug），kmod 编译需要
@@ -356,6 +371,9 @@ jobs:
           df -h /
           du -sh openwrt/build_dir openwrt/staging_dir openwrt/dl \
             openwrt/.ccache 2>/dev/null || true
+          # 证明 ccache 真在工作（run #3 实测 .ccache 790M；0M/全 miss
+          # 说明 CONFIG_DEVEL/CCACHE 或路径出了问题）
+          ccache -s || true
           rm -rf passwall2-src passwall-packages
           for d in openwrt/build_dir/target-*/xray-core-* \
                    openwrt/build_dir/target-*/sing-box-* \
@@ -382,15 +400,21 @@ jobs:
           ccache -s || true
           df -h /
 
-      - name: Save ccache and dl caches after firmware build
+      - name: Save ccache cache after firmware build
         if: always()
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
-          path: |
-            openwrt/.ccache
-            openwrt/dl
-          key: ccache-dl-zte-g7615-final-${{ github.run_id }}
+          path: openwrt/.ccache
+          key: ccache-zte-passwall2-final-${{ github.run_id }}
+
+      - name: Save dl cache after firmware build
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: openwrt/dl
+          key: dl-zwrt-passwall2-final-${{ github.run_id }}
 
       # 先收集并上传固件，再做 manifest verify：verify 脚本出 bug 时
       # 不能把已编好的固件一起丢掉（honk 预编译版 run #2 教训）。
@@ -481,7 +505,7 @@ jobs:
               fail=1
             fi
           done
-          for pkg in honk luci-app-honk daed mihomo; do
+          for pkg in honk luci-app-honk daed mihomo shadowsocks-rust-sslocal; do
             if grep -qE "^${pkg} - " "$manifest"; then
               echo "::error::$pkg unexpectedly in $manifest (PassWall2 build must not carry it)"
               fail=1

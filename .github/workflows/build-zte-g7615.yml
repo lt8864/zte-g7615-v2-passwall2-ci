@@ -237,6 +237,10 @@ jobs:
           ls -lh bin/packages/*/passwall2/ 2>/dev/null || \
             find bin/packages -name '*passwall2*' -o -name 'xray-core*' \
               -o -name 'sing-box*' | head -n 20 || true
+          # 证明实际用的 host Go >= 1.27（xray-core go.mod 要求，run #1 教训）
+          for go_bin in staging_dir/hostpkg/lib/go-*/bin/go; do
+            if [ -x "$go_bin" ]; then "$go_bin" version || true; fi
+          done
           df -h /
 
       # 教训（honk run #1/#2、kdae run #9）：不要删 .git（REVISION=unknown

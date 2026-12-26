@@ -1,0 +1,58 @@
+# ZTE G7615 + G7615V2 ZWRT + PassWall2 云编译
+
+独立 CI 仓库脚手架：把本目录内容放到仓库根目录，手动 Run workflow。
+单 job、multi-profile + per-device rootfs 双编。无 Rust/BTF 需求，
+冷缓存预计比 honk-inbound 版短（toolchain + Go 双内核为主）。
+
+## 默认输入
+
+- `source_repo=lt8864/ZWRT`，`source_ref=next`（2026-12-26 核实 HEAD `f12059ad`）
+- `passwall2_repo=Openwrt-Passwall/openwrt-passwall2`，`passwall2_ref=main`
+  （核实 `4764c7d`，luci-app-passwall2 26.12.1）
+- `passwall_packages_repo=Openwrt-Passwall/openwrt-passwall-packages`，
+  `passwall_packages_ref=main`（核实 `2aa6a1d`，xray-core 26.12.22、
+  sing-box 1.14.11）
+- `disable_flow_offload=true`
+
+## 集成方式
+
+- ZWRT feeds（immortalwrt packages / fxfall luci / routing / telephony，
+  feeds.conf.default 已锁定 commit）无 kenzok8；注入前删除 feed 中同名
+  符号链接，PassWall2 本体与依赖以注入版为准，避免 feed 版遮蔽。
+- 注入到 `package/passwall2/`：luci-app-passwall2 + chinadns-ng、geoview、
+  shadowsocks-rust、shadowsocksr-libev、simple-obfs、sing-box、tcping、
+  v2ray-geodata、v2ray-plugin、xray-core。haproxy、lyaml 由 feeds 提供，
+  prepare 阶段断言存在，缺了 fail-fast。
+- 双内核：`Basic_Core_All`（Makefile choice 符号，不是 INCLUDE_Xray/SingBox）
+  = Xray + sing-box。可选组件按上游 aarch64 默认显式写死：Haproxy、
+  SS-Rust 客户端、SSR 客户端、Simple-Obfs、V2ray-Plugin；Server 组件不进。
+- 透明代理 nftables 模式：select chinadns-ng + dnsmasq-full（nftset）+
+  kmod-nft-tproxy/socket。冲突对三对显式取舍并 prepare 断言：
+  firewall4/fw3、ip-full/ip-tiny、dnsmasq-full/dnsmasq。
+- 不带 honk/daed/mihomo（prepare + manifest 双重断言）；不需要 BTF/bpffs，
+  不改内核 fragment。flow offload 首启默认关（NPU 硬件卸载可能绕过
+  nftables tproxy 导致分流失效）。
+- 先单独编 xray-core + sing-box + luci-app-passwall2 fail-fast，再 world；
+  固件先上传、后做 manifest verify；失败上传 logs + defconfig。
+
+## 体积估算与 G7615 104MiB 风险
+
+- 参考实测：honk 预编译双编版 G7615 sysupgrade 41M（含 honk+doona）；
+  去掉 honk 后底包约 28–32M。PassWall2 本体约 0.3M，大头是双内核
+  （xray/sing-box Go 二进制）+ geo 数据 + 可选组件，squashfs 压缩后
+  预计净增约 25–38M。
+- 预计 sysupgrade：**约 55–70M**（双机相近）。G7615 Syzygy 布局是
+  12MiB kernel + **104MiB rootfs UBI**，rootfs squashfs 预计约 45–60M，
+  距 104MiB 上限有较大余量，**超限风险低**；workflow 收集步会打印每台
+  sysupgrade/initramfs 的 MiB，G7615 sysupgrade 超 116MiB 时发 warning。
+- 若将来加组件导致逼近上限，优先砍 sing-box 改 Xray 单内核
+  （`Basic_Core_Xray`，约省 12–18M），或关 SS-Rust/SSR/V2ray-Plugin。
+
+## 刷机警告
+
+- **两台固件不能混刷**：G7615（ZX279132，镜像前缀 `zwrt-zte-zx279132-zte_g7615-`）
+  是 Syzygy 双 UBI，需先装 Syzygy U-Boot 并 TFTP initramfs 验证；
+  G7615V2（ZX279133，前缀 `zwrt-zte-zx279133-zte_g7615v2-`）是共享动态 UBI。
+- 刷完先在 LuCI「服务 → PassWall 2」配节点/订阅再启用透明代理；
+  不要与 honk/daed 同时启用分流（本固件不带它们）。
+- flow offload 首启默认关闭；想恢复 NPU 卸载先实测分流是否仍命中。

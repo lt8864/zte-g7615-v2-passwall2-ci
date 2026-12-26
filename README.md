@@ -1,7 +1,8 @@
 # ZTE G7615 + G7615V2 ZWRT + PassWall2 云编译
 
 独立 CI 仓库脚手架：把本目录内容放到仓库根目录，手动 Run workflow。
-单 job、multi-profile + per-device rootfs 双编。无 Rust/BTF 需求，
+单 job、multi-profile + per-device rootfs 双编。无 BTF 需求，
+且已去掉 SS-Rust 客户端以避开 Rust host 工具链（run #3 教训，见下），
 冷缓存预计比 honk-inbound 版短（toolchain + Go 双内核为主）。
 
 ## 默认输入
@@ -20,12 +21,20 @@
   feeds.conf.default 已锁定 commit）无 kenzok8；注入前删除 feed 中同名
   符号链接，PassWall2 本体与依赖以注入版为准，避免 feed 版遮蔽。
 - 注入到 `package/passwall2/`：luci-app-passwall2 + chinadns-ng、geoview、
-  shadowsocks-rust、shadowsocksr-libev、simple-obfs、sing-box、tcping、
-  v2ray-geodata、v2ray-plugin、xray-core。haproxy、lyaml 由 feeds 提供，
-  prepare 阶段断言存在，缺了 fail-fast。
+  shadowsocksr-libev、simple-obfs、sing-box、tcping、v2ray-geodata、
+  v2ray-plugin、xray-core。haproxy、lyaml 由 feeds 提供，prepare 阶段
+  断言存在，缺了 fail-fast。shadowsocks-rust 不注入（见下）。
 - 双内核：`Basic_Core_All`（Makefile choice 符号，不是 INCLUDE_Xray/SingBox）
   = Xray + sing-box。可选组件按上游 aarch64 默认显式写死：Haproxy、
-  SS-Rust 客户端、SSR 客户端、Simple-Obfs、V2ray-Plugin；Server 组件不进。
+  SSR 客户端、Simple-Obfs、V2ray-Plugin；Server 组件不进。
+- SS-Rust 客户端关掉（run #3 教训）：内核/双内核/PassWall2 本体全编过后，
+  world 2 分钟倒在 `package/feeds/packages/rust [host] failed to build`。
+  唯一拉 rust/host 的是 shadowsocks-rust（INCLUDE_Shadowsocks_Rust_Client
+  上游 aarch64 默认 y，select shadowsocks-rust-sslocal，其 Makefile
+  `PKG_BUILD_DEPENDS+=rust/host`）。SS 协议 Xray/sing-box 本身支持，
+  去掉不丢节点类型，省 Rust host 编译时间与体积；种子显式 not set，
+  prepare 断言 INCLUDE_Shadowsocks_Rust_* 与 shadowsocks-rust-* 未选中，
+  manifest 亦断言无 shadowsocks-rust-sslocal。
 - 透明代理 nftables 模式：select chinadns-ng + dnsmasq-full（nftset）+
   kmod-nft-tproxy/socket。冲突对三对显式取舍并 prepare 断言：
   firewall4/fw3、ip-full/ip-tiny、dnsmasq-full/dnsmasq。
@@ -43,10 +52,17 @@
   但已带 golang1.27 包，prepare 把默认值切到 feed 最高 golang1.x 并断言
   >= 1.27（immortalwrt packages master 已同样切到 1.27），不降级内核、
   只编一份 host Go。
+- ccache/dl 缓存（run #3 核查）：ccache 本身在工作（CONFIG_DEVEL+
+  CONFIG_CCACHE 断言通过，step21 实测 openwrt/.ccache 790M），但
+  run #1-#3 restore 每轮 miss——save 存 [.ccache, dl] 合并路径、
+  restore 只取单路径，actions/cache 版本（路径 hash）不一致。
+  已拆成 ccache/dl 各自 save/restore 且 path 逐字相同；free-disk 步
+  打印 ccache -s 留证。缓存按仓库隔离，不与 honk 版共享。
 - toolchain 缓存（Silva 要求）：staging host/hostpkg/toolchain-* +
   build_dir host/hostpkg/toolchain-*（含 stamp/.built）整存，key 绑
-  源码 SHA + Go 版本 + config/feeds/prepare hash，无 restore-keys
-  模糊匹配；命中后 verify（gcc 能跑、host Go 版本一致、tools stamp
+  源码 SHA + Go 版本（config/prepare 断言改动不进 key，否则改断言
+  就冷编；restore-keys 只放宽同 SHA+Go 前缀兼容旧 key）；命中后
+  verify（gcc 能跑、host Go 版本一致、tools stamp
   存在，tc_stamp 只诊断不硬卡——kdae 版曾因此每轮回退）通过才跳过
   tools/toolchain 步，失败丢弃回退冷编。toolchain 步顺带预编
   golang/host 进 hostpkg。加缓存的这轮只保存、下一轮才命中省约
@@ -63,7 +79,7 @@
   距 104MiB 上限有较大余量，**超限风险低**；workflow 收集步会打印每台
   sysupgrade/initramfs 的 MiB，G7615 sysupgrade 超 116MiB 时发 warning。
 - 若将来加组件导致逼近上限，优先砍 sing-box 改 Xray 单内核
-  （`Basic_Core_Xray`，约省 12–18M），或关 SS-Rust/SSR/V2ray-Plugin。
+  （`Basic_Core_Xray`，约省 12–18M），或关 SSR/V2ray-Plugin（SS-Rust 已关）。
 
 ## 刷机警告
 

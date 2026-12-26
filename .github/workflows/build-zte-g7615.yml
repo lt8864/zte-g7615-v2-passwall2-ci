@@ -172,6 +172,7 @@ jobs:
           CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -s || true
 
       - name: Prepare feeds, inject PassWall2 packages, defconfig and assert
+        id: prepare
         shell: bash
         env:
           OPENWRT_DIR: ${{ github.workspace }}/openwrt
@@ -192,10 +193,79 @@ jobs:
           find dl -type f -size -1024c -delete
           make download -j8
 
+      # toolchain 缓存（Silva 要求）：Actions 不能从失败处续跑，靠缓存
+      # 跳过 tools/toolchain 整步（run #1 该步约 36 分钟）。加缓存的这轮
+      # 只保存、下一轮才命中省时。
+      # 缓存清单：staging 产物 + build_dir 的 stamp/.built 一起存，
+      # 只存产物不存 stamp，make 仍会逐个重编 host 包。
+      # key 精确绑定源码 SHA + Go 版本 + config/feeds/prepare hash：
+      # prepare 会切 GO_DEFAULT_VERSION（1.26->1.27），host Go 在
+      # hostpkg 里，key 不含 Go 版本/prepare 就可能恢复到旧 1.26
+      # hostpkg，xray 编译步才爆。不设 restore-keys 模糊匹配：
+      # toolchain 与源码强绑定，宁可冷编不要旧 toolchain 配新源码。
+      # 前提：staging 内有绝对路径引用，runner 路径每轮固定
+      # /home/runner/work/<repo>/<repo> 才可复用；换仓库名/自托管
+      # runner 时 verify 断言失败回退冷编，不杀构建。
+      # 体积约 1.5-2.5GB，注意仓库 10GB 缓存上限与 dl/ccache 挤兑；
+      # 被驱逐只损失一轮冷编，不影响正确性。
+      - name: Restore toolchain cache
+        id: toolchain-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+            openwrt/build_dir/toolchain-*
+          key: toolchain-zte-passwall2-${{ steps.resolve.outputs.source_sha }}-go${{ steps.prepare.outputs.go_version }}-${{ hashFiles('ci/config/zte-g7615-g7615v2.config', 'openwrt/feeds.conf.default', 'ci/scripts/prepare.sh') }}
+
+      - name: Verify restored toolchain (fallback to cold build if bad)
+        id: toolchain-verify
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.toolchain-cache.outputs.cache-hit }}
+          EXPECTED_GO_VERSION: ${{ steps.prepare.outputs.go_version }}
+          OPENWRT_DIR: ${{ github.workspace }}/openwrt
+        run: bash ci/scripts/verify-toolchain-cache.sh
+
       - name: Build host tools and toolchain
+        if: steps.toolchain-verify.outputs.usable != 'true'
         working-directory: openwrt
         shell: bash
-        run: make tools/compile toolchain/compile -j"$(nproc)"
+        run: |
+          set -euo pipefail
+          make tools/compile toolchain/compile -j"$(nproc)"
+          # 顺带把 host Go 编好一起进缓存（xray/sing-box 需要，bootstrap
+          # 要几分钟）；失败不致命，双内核步会按依赖正常编，但那样
+          # 保存的缓存里没有 Go，下一轮 verify 会回退冷编——日志里
+          # 看到这条 warning 就要查 golang/host 为什么编不过。
+          make package/golang/host/compile -j"$(nproc)" || \
+            echo "::warning::golang/host prebuild failed; will build in core compile step and toolchain cache will lack Go"
+          for go_bin in staging_dir/hostpkg/lib/go-*/bin/go; do
+            if [ -x "$go_bin" ]; then "$go_bin" version || true; fi
+          done
+          du -sh staging_dir/host staging_dir/hostpkg staging_dir/toolchain-* \
+            build_dir/host build_dir/hostpkg build_dir/toolchain-* \
+            2>/dev/null || true
+
+      # toolchain 步成功后立即保存（本步隐含 success()，toolchain 编
+      # 失败不保存半成品）；已命中时跳过，避免同 key 重复 save。
+      # 保存失败只 warning 不杀构建（continue-on-error）。
+      - name: Save toolchain cache
+        if: steps.toolchain-verify.outputs.usable != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+            openwrt/build_dir/toolchain-*
+          key: toolchain-zte-passwall2-${{ steps.resolve.outputs.source_sha }}-go${{ steps.prepare.outputs.go_version }}-${{ hashFiles('ci/config/zte-g7615-g7615v2.config', 'openwrt/feeds.conf.default', 'ci/scripts/prepare.sh') }}
 
       # actions/cache 的 post 保存步在 job 失败时会被跳过，导致 ccache/dl
       # 每轮都冷启动。改 restore/save 分离 + always 保存。

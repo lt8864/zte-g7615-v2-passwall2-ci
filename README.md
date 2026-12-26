@@ -34,6 +34,11 @@
   nftables tproxy 导致分流失效）。
 - 先单独编 xray-core + sing-box + luci-app-passwall2 fail-fast，再 world；
   固件先上传、后做 manifest verify；失败上传 logs + defconfig。
+- Go 版本（run #1 教训）：xray-core 26.12.22 的 go.mod 要求 go >= 1.27，
+  sing-box 1.14.11 要求 1.26；ZWRT 锁定 feed 的 `GO_DEFAULT_VERSION=1.26`
+  但已带 golang1.27 包，prepare 把默认值切到 feed 最高 golang1.x 并断言
+  >= 1.27（immortalwrt packages master 已同样切到 1.27），不降级内核、
+  只编一份 host Go。
 
 ## 体积估算与 G7615 104MiB 风险
 

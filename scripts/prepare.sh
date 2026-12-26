@@ -59,6 +59,43 @@ for name in luci-app-passwall2 $INJECT_PKGS; do
   find package/feeds -maxdepth 2 -name "$name" -type l -delete 2>/dev/null || true
 done
 
+# --- 2b. Go 版本：xray-core 26.12.22 的 go.mod 要求 go >= 1.27，sing-box
+# 1.14.11 要求 1.26；ZWRT 锁定 feed 的 GO_DEFAULT_VERSION=1.26（run #1
+# 因此在 xray 编译步失败），但同一 feed 已带 golang1.27 包。把默认值切到
+# feed 里最高的 golang1.x（与 immortalwrt packages master 已切 1.27 的做法
+# 一致），所有用 golang/host 的包统一走新版，只编一份 host Go，不降级内核。
+# 断言在 prepare 阶段 fail-fast，别等 toolchain 编完才暴露。
+GO_VALUES="feeds/packages/lang/golang/golang-values.mk"
+test -f "$GO_VALUES"
+go_default_before="$(grep -m1 '^GO_DEFAULT_VERSION:=' "$GO_VALUES" | cut -d= -f2)"
+go_max="$(find feeds/packages/lang/golang -maxdepth 1 -type d -name 'golang1.*' \
+  -printf '%f\n' 2>/dev/null | sed 's/^golang//' | sort -V | tail -n1 || true)"
+echo "golang: feed GO_DEFAULT_VERSION=$go_default_before, highest available=$go_max"
+if [ -z "$go_max" ] || \
+   [ "$(printf '1.27\n%s\n' "$go_max" | sort -V | head -n1)" != "1.27" ]; then
+  echo "::error::feed has no golang >= 1.27 (highest: ${go_max:-none}); xray-core go.mod requires go >= 1.27. Inject a newer golang package or pin passwall-packages to a go1.26-compatible commit."
+  exit 1
+fi
+test -f "feeds/packages/lang/golang/golang${go_max}/Makefile"
+sed -i "s/^GO_DEFAULT_VERSION:=.*/GO_DEFAULT_VERSION:=${go_max}/" "$GO_VALUES"
+if ! grep -qx "GO_DEFAULT_VERSION:=${go_max}" "$GO_VALUES"; then
+  echo "::error::failed to set GO_DEFAULT_VERSION:=${go_max} in $GO_VALUES"
+  grep -n '^GO_DEFAULT_VERSION' "$GO_VALUES" || true
+  exit 1
+fi
+# 注入的 Go 包必须走 golang/host（吃上面的默认值）或显式 golang${go_max}/host，
+# 若上游改成钉死旧版 golang1.26/host，这里直接报错而不是编到一半才失败。
+for name in xray-core sing-box geoview v2ray-plugin; do
+  if grep -qE 'PKG_BUILD_DEPENDS.*golang1\.[0-9]+/host' \
+       "$PASSWALL_PKGS_DIR/$name/Makefile" && \
+     ! grep -q "golang${go_max}/host" "$PASSWALL_PKGS_DIR/$name/Makefile"; then
+    echo "::error::$name pins an older golang/host in its Makefile; check its go.mod requirement against go $go_max."
+    grep -E 'PKG_BUILD_DEPENDS' "$PASSWALL_PKGS_DIR/$name/Makefile" || true
+    exit 1
+  fi
+done
+echo "golang: GO_DEFAULT_VERSION set to $go_max (>= xray-core go.mod 1.27 requirement)"
+
 # --- 3. Inject packages ---
 mkdir -p package/passwall2
 rm -rf package/passwall2/luci-app-passwall2

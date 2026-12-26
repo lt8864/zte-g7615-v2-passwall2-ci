@@ -32,8 +32,12 @@
 - 不带 honk/daed/mihomo（prepare + manifest 双重断言）；不需要 BTF/bpffs，
   不改内核 fragment。flow offload 首启默认关（NPU 硬件卸载可能绕过
   nftables tproxy 导致分流失效）。
-- 先单独编 xray-core + sing-box + luci-app-passwall2 fail-fast，再 world；
-  固件先上传、后做 manifest verify；失败上传 logs + defconfig。
+- 先 `make target/linux/compile` 编内核，再单独编 xray-core +
+  sing-box + luci-app-passwall2 fail-fast，最后 world；固件先上传、
+  后做 manifest verify；失败上传 logs + defconfig。内核必须在双内核
+  之前（run #2 教训）：sing-box 依赖链拉起 kmod 包
+  （gpio-button-hotplug），需要 linux `.config`，内核没编直接
+  No rule to make target；`target/linux/prepare` 不生成 `.config`。
 - Go 版本（run #1 教训）：xray-core 26.12.22 的 go.mod 要求 go >= 1.27，
   sing-box 1.14.11 要求 1.26；ZWRT 锁定 feed 的 `GO_DEFAULT_VERSION=1.26`
   但已带 golang1.27 包，prepare 把默认值切到 feed 最高 golang1.x 并断言

@@ -1,0 +1,423 @@
+name: Build ZTE G7615 + G7615V2 ZWRT + PassWall2
+
+# 独立 CI 仓库用法：把本目录内容放到一个仓库根目录后手动 Run workflow。
+# 不要把 config/、scripts/ 合进 ZWRT 源码仓库：ZWRT 的 CI gate 禁止
+# configs/*.defconfig 等非标准布局，独立 CI 仓库最干净。
+"on":
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "ZWRT 源码仓库 (owner/repo)"
+        required: true
+        default: "lt8864/ZWRT"
+      source_ref:
+        description: "ZWRT 分支/tag/SHA（默认分支是 next，不是 master/main）"
+        required: true
+        default: "next"
+      passwall2_repo:
+        description: "PassWall2 仓库 (owner/repo)"
+        required: true
+        default: "Openwrt-Passwall/openwrt-passwall2"
+      passwall2_ref:
+        description: "PassWall2 分支/tag/SHA（默认分支 main）"
+        required: true
+        default: "main"
+      passwall_packages_repo:
+        description: "PassWall 依赖包仓库 (owner/repo)"
+        required: true
+        default: "Openwrt-Passwall/openwrt-passwall-packages"
+      passwall_packages_ref:
+        description: "PassWall 依赖包分支/tag/SHA（默认分支 main）"
+        required: true
+        default: "main"
+      disable_flow_offload:
+        description: "首次开机关闭 firewall flow_offloading/hw（PassWall2 nftables 透明代理与 NPU 硬件卸载冲突时必需）"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-zte-g7615-v2-passwall2-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  GIT_TERMINAL_PROMPT: "0"
+  CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}/openwrt
+
+jobs:
+  build:
+    name: ZTE G7615 + G7615V2 (zte/zx279133)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Checkout CI assets
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          persist-credentials: false
+
+      - name: Checkout ZWRT source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          path: openwrt
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout PassWall2 source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.passwall2_repo }}
+          ref: ${{ inputs.passwall2_ref }}
+          path: passwall2-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout PassWall packages
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.passwall_packages_repo }}
+          ref: ${{ inputs.passwall_packages_ref }}
+          path: passwall-packages
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve versions from source
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          pw2_ver="$(grep -m1 '^PKG_VERSION:=' passwall2-src/luci-app-passwall2/Makefile | cut -d= -f2)"
+          xray_ver="$(grep -m1 '^PKG_VERSION:=' passwall-packages/xray-core/Makefile | cut -d= -f2)"
+          sing_ver="$(grep -m1 '^PKG_VERSION:=' passwall-packages/sing-box/Makefile | cut -d= -f2)"
+          {
+            echo "PASSWALL2_VERSION=$pw2_ver"
+            echo "XRAY_VERSION=$xray_ver"
+            echo "SINGBOX_VERSION=$sing_ver"
+          } >> "$GITHUB_ENV"
+          {
+            echo "source_sha=$(git -C openwrt rev-parse HEAD)"
+            echo "passwall2_sha=$(git -C passwall2-src rev-parse HEAD)"
+            echo "passwall_packages_sha=$(git -C passwall-packages rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          git -C openwrt log -1 --oneline
+          git -C passwall2-src log -1 --oneline
+          git -C passwall-packages log -1 --oneline
+          echo "luci-app-passwall2=$pw2_ver xray-core=$xray_ver sing-box=$sing_ver"
+          cat openwrt/feeds.conf.default
+
+      - name: Free disk space
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /swapfile /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache /usr/local/share/powershell \
+            /usr/local/share/chromium /opt/microsoft /usr/share/swift || true
+          sudo docker image prune -af || true
+          sudo apt-get clean || true
+          df -h /
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler ecj fastjar file flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libclang-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool \
+            libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
+            p7zip-full pahole patch pkgconf python3 python3-setuptools \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
+            zlib1g-dev zstd
+          ccache --max-size=5G
+          ccache --set-config=compression=true
+          ccache -z || true
+
+      # ccache/dl 缓存前缀与 honk 版共用 ccache-dl-zte-g7615-：同一 ZWRT
+      # 源码与 toolchain，命中可省约 1 小时。save/restore 前缀必须一致。
+      - name: Cache OpenWrt downloads (dl)
+        uses: actions/cache/restore@v4
+        with:
+          path: openwrt/dl
+          key: dl-zwrt-passwall2-${{ inputs.source_ref }}-${{ hashFiles('openwrt/feeds.conf.default', 'passwall2-src/luci-app-passwall2/Makefile', 'passwall-packages/xray-core/Makefile', 'passwall-packages/sing-box/Makefile') }}
+          restore-keys: |
+            dl-zwrt-
+
+      - name: Cache ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: openwrt/.ccache
+          key: ccache-dl-zte-g7615-${{ github.run_id }}
+          restore-keys: |
+            ccache-dl-zte-g7615-
+            ccache-zte-g7615-
+
+      - name: Re-apply ccache limits after restore
+        shell: bash
+        run: |
+          mkdir -p openwrt/.ccache
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache --max-size=5G
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -s || true
+
+      - name: Prepare feeds, inject PassWall2 packages, defconfig and assert
+        shell: bash
+        env:
+          OPENWRT_DIR: ${{ github.workspace }}/openwrt
+          PASSWALL2_SRC: ${{ github.workspace }}/passwall2-src
+          PASSWALL_PKGS_DIR: ${{ github.workspace }}/passwall-packages
+          CONFIG_SEED: ${{ github.workspace }}/ci/config/zte-g7615-g7615v2.config
+          OVERLAY_DIR: ${{ github.workspace }}/ci/files
+          META_DIR: ${{ github.workspace }}/artifacts-meta
+          DISABLE_FLOW_OFFLOAD: ${{ inputs.disable_flow_offload }}
+        run: bash ci/scripts/prepare.sh
+
+      - name: Download sources
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make download -j8
+          find dl -type f -size -1024c -delete
+          make download -j8
+
+      - name: Build host tools and toolchain
+        working-directory: openwrt
+        shell: bash
+        run: make tools/compile toolchain/compile -j"$(nproc)"
+
+      # actions/cache 的 post 保存步在 job 失败时会被跳过，导致 ccache/dl
+      # 每轮都冷启动。改 restore/save 分离 + always 保存。
+      - name: Save ccache and dl caches (even on later failure)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/dl
+          key: ccache-dl-zte-g7615-${{ github.run_id }}
+
+      # 先单独编双内核 + PassWall2 本体 fail-fast（借鉴 daed 先编经验）：
+      # Go 版本/上游源码问题在这里暴露，别等 world 编到最后才发现。
+      # PassWall2 不需要 BTF，不单独编内核验证。
+      - name: Compile Xray + sing-box + PassWall2 first (fail fast)
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! make package/xray-core/compile package/sing-box/compile \
+               package/luci-app-passwall2/compile -j"$(nproc)"; then
+            echo "::error::PassWall2 core compile failed; rerunning single-thread verbose"
+            make package/xray-core/compile package/sing-box/compile \
+              package/luci-app-passwall2/compile -j1 V=s
+            exit 1
+          fi
+          for bin in xray sing-box; do
+            f="$(find build_dir -maxdepth 4 -path "*/${bin}-*/${bin}" -type f 2>/dev/null | head -n1 || true)"
+            if [ -z "$f" ]; then
+              f="$(find staging_dir -path "*/usr/bin/${bin}" -type f 2>/dev/null | head -n1 || true)"
+            fi
+            echo "${bin}: ${f:-not found in build/staging dir (check .apk below)}"
+            if [ -n "$f" ]; then
+              file "$f" || true
+              ls -lh "$f" || true
+            fi
+          done
+          ls -lh bin/packages/*/passwall2/ 2>/dev/null || \
+            find bin/packages -name '*passwall2*' -o -name 'xray-core*' \
+              -o -name 'sing-box*' | head -n 20 || true
+          df -h /
+
+      # 教训（honk run #1/#2、kdae run #9）：不要删 .git（REVISION=unknown
+      # 使 apk 版本非法），不要用无兜底的 glob touch（无匹配 exit 1 杀步）。
+      # 磁盘足够，只删 PassWall2 源码 checkout，保留 build_dir/target/.git。
+      - name: Free disk before firmware build (keep .git and build dirs)
+        shell: bash
+        run: |
+          df -h /
+          du -sh openwrt/build_dir openwrt/staging_dir openwrt/dl \
+            openwrt/.ccache 2>/dev/null || true
+          rm -rf passwall2-src passwall-packages
+          for d in openwrt/build_dir/target-*/xray-core-* \
+                   openwrt/build_dir/target-*/sing-box-* \
+                   openwrt/build_dir/target-*/luci-app-passwall2-*; do
+            if [ -d "$d" ]; then
+              touch "$d/.built" 2>/dev/null || true
+              echo "touched $d/.built"
+            fi
+          done
+          test -d openwrt/.git
+          rev="$(cd openwrt && TOPDIR="$PWD" bash scripts/getver.sh)"
+          echo "REVISION=$rev"
+          test -n "$rev"
+          test "$rev" != "unknown"
+          df -h /
+
+      - name: Build firmware
+        timeout-minutes: 180
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)"
+          ccache -s || true
+          df -h /
+
+      - name: Save ccache and dl caches after firmware build
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/dl
+          key: ccache-dl-zte-g7615-final-${{ github.run_id }}
+
+      # 先收集并上传固件，再做 manifest verify：verify 脚本出 bug 时
+      # 不能把已编好的固件一起丢掉（honk 预编译版 run #2 教训）。
+      - name: Collect firmware artifacts and report sizes
+        env:
+          SOURCE_SHA: ${{ steps.resolve.outputs.source_sha }}
+          PASSWALL2_SHA: ${{ steps.resolve.outputs.passwall2_sha }}
+          PASSWALL_PACKAGES_SHA: ${{ steps.resolve.outputs.passwall_packages_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd openwrt
+          ls -lh bin/targets/zte/zx279133/
+          mkdir -p "$GITHUB_WORKSPACE/artifacts-meta"
+          # multi-profile 只生成单个 target 级 manifest
+          # （zwrt-zte-zx279133.manifest），不要假设每设备一个。
+          manifest="$(ls bin/targets/zte/zx279133/*.manifest 2>/dev/null | head -n1 || true)"
+          if [ -n "$manifest" ]; then
+            echo "manifest: $manifest"
+            cp "$manifest" "$GITHUB_WORKSPACE/artifacts-meta/"
+          else
+            echo "::warning::no manifest found under bin/targets/zte/zx279133/"
+            ls bin/targets/zte/zx279133/ || true
+          fi
+          # 精确匹配 -<device>- ：*zte_g7615* 会同时命中 g7615v2，不能用。
+          for dev in zte_g7615 zte_g7615v2; do
+            ls bin/targets/zte/zx279133/*-${dev}-*sysupgrade* >/dev/null
+            ls bin/targets/zte/zx279133/*-${dev}-*initramfs* >/dev/null
+            for f in bin/targets/zte/zx279133/*-${dev}-*sysupgrade* \
+                     bin/targets/zte/zx279133/*-${dev}-*initramfs*; do
+              bytes="$(stat -c%s "$f")"
+              mib="$(awk -v b="$bytes" 'BEGIN{printf "%.1f", b/1048576}')"
+              echo "$f ${bytes} bytes (${mib} MiB)"
+            done
+          done
+          # G7615 Syzygy 双 UBI：12MiB kernel + 104MiB rootfs UBI，
+          # sysupgrade 超 116MiB 要警惕（rootfs squashfs 本身须 <104MiB）。
+          for f in bin/targets/zte/zx279133/*-zte_g7615-*sysupgrade*; do
+            if [ "$(stat -c%s "$f")" -gt $((116 * 1024 * 1024)) ]; then
+              echo "::warning::$f exceeds 116MiB (G7615 12MiB kernel + 104MiB rootfs UBI); check rootfs size before flashing, consider Xray-only core"
+            fi
+          done
+          cp .config "$GITHUB_WORKSPACE/artifacts-meta/full.config"
+          cp bin/targets/zte/zx279133/config.buildinfo \
+             "$GITHUB_WORKSPACE/artifacts-meta/" 2>/dev/null || true
+          (cd bin/targets/zte/zx279133 && \
+            sha256sum *-zte_g7615-* *-zte_g7615v2-* > "$GITHUB_WORKSPACE/artifacts-meta/SHA256SUMS")
+          {
+            echo "source=${{ inputs.source_repo }}@${{ inputs.source_ref }} $SOURCE_SHA"
+            echo "passwall2=${{ inputs.passwall2_repo }}@${{ inputs.passwall2_ref }} $PASSWALL2_SHA version=$PASSWALL2_VERSION"
+            echo "passwall_packages=${{ inputs.passwall_packages_repo }}@${{ inputs.passwall_packages_ref }} $PASSWALL_PACKAGES_SHA xray-core=$XRAY_VERSION sing-box=$SINGBOX_VERSION"
+            echo "devices=zte_g7615 (ZX279132, Syzygy dual-UBI) + zte_g7615v2 (ZX279133, shared dynamic UBI); do NOT cross-flash"
+            echo "disable_flow_offload=${{ inputs.disable_flow_offload }}"
+            echo "cores=Xray + sing-box (Basic_Core_All), nftables transparent proxy, dnsmasq-full + chinadns-ng"
+          } > "$GITHUB_WORKSPACE/artifacts-meta/BUILD-INFO.txt"
+          cat "$GITHUB_WORKSPACE/artifacts-meta/BUILD-INFO.txt"
+          cat "$GITHUB_WORKSPACE/artifacts-meta/SHA256SUMS"
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: zte-g7615-g7615v2-zwrt-passwall2-${{ steps.resolve.outputs.source_sha }}
+          path: |
+            openwrt/bin/targets/zte/zx279133/*-zte_g7615-*
+            openwrt/bin/targets/zte/zx279133/*-zte_g7615v2-*
+            artifacts-meta/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Verify firmware contains PassWall2 and both cores
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd openwrt
+          manifest="$(ls bin/targets/zte/zx279133/*.manifest 2>/dev/null | head -n1 || true)"
+          if [ -z "$manifest" ]; then
+            echo "::error::manifest not found; firmware already uploaded, check bin/targets listing in collect step"
+            ls -lh bin/targets/zte/zx279133/ || true
+            exit 1
+          fi
+          echo "manifest: $manifest"
+          fail=0
+          for pkg in luci-app-passwall2 xray-core sing-box chinadns-ng dnsmasq-full; do
+            if grep -E "^${pkg} - " "$manifest"; then
+              echo "ok      $pkg in manifest"
+            else
+              echo "::error::$pkg not in $manifest"
+              fail=1
+            fi
+          done
+          for pkg in honk luci-app-honk daed mihomo; do
+            if grep -qE "^${pkg} - " "$manifest"; then
+              echo "::error::$pkg unexpectedly in $manifest (PassWall2 build must not carry it)"
+              fail=1
+            fi
+          done
+          if [ "$fail" -ne 0 ]; then
+            echo "full manifest:"
+            cat "$manifest"
+            exit 1
+          fi
+          echo "manifest check OK: PassWall2 + Xray + sing-box present, no honk/daed"
+
+      - name: Upload PassWall2 apk (optional, for reinstall)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zte-g7615-passwall2-apk
+          path: |
+            openwrt/bin/packages/**/luci-app-passwall2*.apk
+            openwrt/bin/packages/**/xray-core*.apk
+            openwrt/bin/packages/**/sing-box*.apk
+            openwrt/bin/packages/**/chinadns-ng*.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zte-g7615-passwall2-build-logs
+          path: |
+            openwrt/logs/**
+            artifacts-meta/*
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Summary
+        if: success()
+        shell: bash
+        run: |
+          {
+            echo "### ZTE G7615 + G7615V2 ZWRT + PassWall2"
+            echo ""
+            echo "- devices: \`zte_g7615\` (ZX279132, Syzygy dual-UBI) + \`zte_g7615v2\` (ZX279133, shared dynamic UBI); do NOT cross-flash"
+            echo "- PassWall2 $PASSWALL2_VERSION, Xray $XRAY_VERSION + sing-box $SINGBOX_VERSION (dual core, nftables)"
+            echo "- first boot: configure nodes/subscription in LuCI Services -> PassWall 2 before enabling"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,7 +1,7 @@
 # ZTE G7615 + G7615V2 ZWRT + PassWall2 云编译
 
 独立 CI 仓库脚手架：把本目录内容放到仓库根目录，手动 Run workflow。
-单 job、multi-profile + per-device rootfs 双编。无 BTF 需求，
+单 job、multi-profile + per-device rootfs 双编。内核开 BTF（为 NaiLink/dae），
 且已去掉 SS-Rust 客户端以避开 Rust host 工具链（run #3 教训，见下），
 冷缓存预计比 honk-inbound 版短（toolchain + Go 双内核为主）。
 
@@ -38,7 +38,7 @@
 - 透明代理 nftables 模式：select chinadns-ng + dnsmasq-full（nftset）+
   kmod-nft-tproxy/socket。冲突对三对显式取舍并 prepare 断言：
   firewall4/fw3、ip-full/ip-tiny、dnsmasq-full/dnsmasq。
-- 不带 honk/daed/mihomo（prepare + manifest 双重断言）；不需要 BTF/bpffs，
+- 不带 honk/daed/mihomo（prepare + manifest 双重断言）；内核 `DEBUG_INFO_BTF=y` + `vmlinux-btf-builtin` + bpffs 开机挂载，NaiLink/dae 可直接用；另产 detached `vmlinux-btf` apk artifact（锁本次内核 vermagic，旧版固件装不上、需刷新版），
   不改内核 fragment。flow offload 首启默认关（NPU 硬件卸载可能绕过
   nftables tproxy 导致分流失效）。
 - 先 `make target/linux/compile` 编内核，再单独编 xray-core +

@@ -88,6 +88,17 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # daeuniverse 包定义固定提交（与 honk-inbound 版一致）：只用
+      # vmlinux-btf / vmlinux-btf-builtin 两个定义。
+      - name: Checkout daeuniverse OpenWrt packages
+        uses: actions/checkout@v4
+        with:
+          repository: daeuniverse/openwrt-packages
+          ref: cfed668a3f8b93eccc833f00c80bc9b5620f6d98
+          path: owrt-packages
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Resolve versions from source
         id: resolve
         shell: bash
@@ -182,6 +193,7 @@ jobs:
           OPENWRT_DIR: ${{ github.workspace }}/openwrt
           PASSWALL2_SRC: ${{ github.workspace }}/passwall2-src
           PASSWALL_PKGS_DIR: ${{ github.workspace }}/passwall-packages
+          DAEUNIVERSE_PKGS_DIR: ${{ github.workspace }}/owrt-packages
           CONFIG_SEED: ${{ github.workspace }}/ci/config/zte-g7615-g7615v2.config
           OVERLAY_DIR: ${{ github.workspace }}/ci/files
           META_DIR: ${{ github.workspace }}/artifacts-meta
@@ -299,8 +311,8 @@ jobs:
       # "No rule to make target .../linux-7.3.10/.config"。
       # target/linux/prepare 不生成 .config、target/linux/configure 不是
       # 有效 target（honk 版已验证）；直接 target/linux/compile，
-      # world 本来也要编内核，不额外耗时。PassWall2 不需要 BTF，
-      # 这里只断言 .config 存在，不查 BPF/BTF 符号。
+      # world 本来也要编内核，不额外耗时。编完查生成 .config 的
+      # BPF/BTF 符号（为 NaiLink/dae 补的），缺了在这里 fail-fast。
       - name: Compile kernel first (kmod deps need linux .config)
         working-directory: openwrt
         shell: bash
@@ -326,6 +338,27 @@ jobs:
             exit 1
           fi
           echo "kernel .config: $kconfig"
+          fail=0
+          for sym in CONFIG_BPF CONFIG_BPF_SYSCALL CONFIG_BPF_JIT \
+                     CONFIG_CGROUP_BPF CONFIG_NET_CLS_ACT \
+                     CONFIG_DEBUG_INFO CONFIG_DEBUG_INFO_BTF; do
+            if grep -qx "${sym}=y" "$kconfig"; then
+              echo "ok      ${sym}=y"
+            else
+              echo "::error::${sym} is not =y in kernel config (BTF fragment did not take effect)"
+              grep -E "^#? ?${sym}(=| is not set)" "$kconfig" || echo "  (absent)"
+              fail=1
+            fi
+          done
+          for sym in CONFIG_NET_INGRESS CONFIG_NET_EGRESS CONFIG_BPF_EVENTS \
+                     CONFIG_XDP_SOCKETS CONFIG_FUNCTION_TRACER \
+                     CONFIG_DYNAMIC_FTRACE; do
+            grep -qE "^${sym}=[ym]$" "$kconfig" \
+              && echo "ok      $(grep -E "^${sym}=" "$kconfig")" \
+              || echo "::warning::${sym} not enabled in kernel config"
+          done
+          [ "$fail" -eq 0 ] || exit 1
+          echo "kernel BPF/BTF check OK"
           df -h /
 
       # 再单独编双内核 + PassWall2 本体 fail-fast（借鉴 daed 先编经验）：
@@ -497,7 +530,7 @@ jobs:
           fi
           echo "manifest: $manifest"
           fail=0
-          for pkg in luci-app-passwall2 xray-core sing-box chinadns-ng dnsmasq-full; do
+          for pkg in luci-app-passwall2 xray-core sing-box chinadns-ng dnsmasq-full vmlinux-btf-builtin; do
             if grep -E "^${pkg} - " "$manifest"; then
               echo "ok      $pkg in manifest"
             else
@@ -516,7 +549,54 @@ jobs:
             cat "$manifest"
             exit 1
           fi
-          echo "manifest check OK: PassWall2 + Xray + sing-box present, no honk/daed"
+          echo "manifest check OK: PassWall2 + Xray + sing-box + vmlinux-btf-builtin present, no honk/daed"
+
+      # detached vmlinux-btf 真包：从本次内核 vmlinux 提取 .BTF blob，
+      # 用 daeuniverse 定义单独编 apk。EXTRA_DEPENDS 锁死本次内核
+      # version+vermagic，只能装到同一次构建的固件（旧 PassWall2 版
+      # 内核配置不同、vermagic 不同，装不上是预期保护，不要强装）。
+      # 放在固件上传+manifest verify 之后：这步失败不丢固件。
+      - name: Build detached vmlinux-btf apk from built kernel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd openwrt
+          vmlinux="$(find build_dir -path 'build_dir/target-*/linux-*/linux-*/vmlinux' -type f 2>/dev/null | sort | head -n1 || true)"
+          if [ -z "$vmlinux" ]; then
+            echo "::error::built vmlinux not found under build_dir/target-*"
+            find build_dir -maxdepth 5 -name vmlinux 2>/dev/null | head || true
+            exit 1
+          fi
+          kdir="$(dirname "$vmlinux")"
+          krel="$(cat "$kdir/include/config/kernel.release")"
+          kver="$(printf '%s' "$krel" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+          echo "vmlinux=$vmlinux kernel.release=$krel version=$kver"
+          objcopy="$(find staging_dir/toolchain-*/bin -name '*-objcopy' -type f 2>/dev/null | sort | head -n1 || true)"
+          [ -n "$objcopy" ] || objcopy="$(command -v llvm-objcopy || command -v objcopy || true)"
+          [ -n "$objcopy" ] || { echo "::error::no objcopy found"; exit 1; }
+          blob="$GITHUB_WORKSPACE/artifacts-meta/vmlinux.btf"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts-meta"
+          "$objcopy" --dump-section .BTF="$blob" "$vmlinux"
+          magic="$(od -An -tx1 -N2 "$blob" | tr -d ' \n')"
+          echo "BTF blob: $blob $(stat -c%s "$blob") bytes magic=$magic"
+          [ "$magic" = "9feb" ] || { echo "::error::extracted .BTF magic $magic != 9feb (DEBUG_INFO_BTF not in vmlinux?)"; exit 1; }
+          make package/vmlinux-btf/compile -j"$(nproc)" \
+            VMLINUX_BTF_SRC="$blob" \
+            VMLINUX_BTF_VERSION="$kver" \
+            VMLINUX_BTF_KERNEL_RELEASE="$krel"
+          apk_file="$(find bin/packages -name 'vmlinux-btf-*.apk' -type f 2>/dev/null | sort | head -n1 || true)"
+          [ -n "$apk_file" ] || { echo "::error::vmlinux-btf apk not produced"; find bin/packages -name '*btf*' || true; exit 1; }
+          ls -lh "$apk_file"
+          echo "VMLINUX_BTF_APK=$apk_file" >> "$GITHUB_ENV"
+
+      - name: Upload vmlinux-btf apk
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vmlinux-btf-apk
+          path: openwrt/bin/packages/**/vmlinux-btf-*.apk
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload PassWall2 apk (optional, for reinstall)
         if: success()
@@ -552,4 +632,5 @@ jobs:
             echo "- devices: \`zte_g7615\` (ZX279132, Syzygy dual-UBI) + \`zte_g7615v2\` (ZX279133, shared dynamic UBI); do NOT cross-flash"
             echo "- PassWall2 $PASSWALL2_VERSION, Xray $XRAY_VERSION + sing-box $SINGBOX_VERSION (dual core, nftables)"
             echo "- first boot: configure nodes/subscription in LuCI Services -> PassWall 2 before enabling"
+            echo "- kernel BTF enabled (DEBUG_INFO_BTF + vmlinux-btf-builtin + bpffs): NaiLink/dae usable; detached vmlinux-btf apk in vmlinux-btf-apk artifact (locked to this kernel vermagic)"
           } >> "$GITHUB_STEP_SUMMARY"

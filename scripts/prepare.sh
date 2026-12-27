@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Prepare a ZWRT tree for ZTE G7615 + G7615V2 + PassWall2 (Xray + sing-box).
-# Inputs (env): OPENWRT_DIR, PASSWALL2_SRC, PASSWALL_PKGS_DIR, CONFIG_SEED,
+# Inputs (env): OPENWRT_DIR, PASSWALL2_SRC, PASSWALL_PKGS_DIR, DAEUNIVERSE_PKGS_DIR,
+#               CONFIG_SEED,
 #               OVERLAY_DIR, META_DIR, DISABLE_FLOW_OFFLOAD (true/false)
 set -euo pipefail
 
 : "${OPENWRT_DIR:?}" "${PASSWALL2_SRC:?}" "${PASSWALL_PKGS_DIR:?}" \
+  "${DAEUNIVERSE_PKGS_DIR:?}" \
   "${CONFIG_SEED:?}" "${OVERLAY_DIR:?}"
 META_DIR="${META_DIR:-$OPENWRT_DIR/../artifacts-meta}"
 mkdir -p "$META_DIR"
@@ -37,6 +39,11 @@ for name in $INJECT_PKGS; do
   test -f "$PASSWALL_PKGS_DIR/$name/Makefile"
 done
 grep -m1 '^PKG_VERSION' "$PASSWALL2_SRC/luci-app-passwall2/Makefile" || true
+# daeuniverse 包定义（固定提交）只用两个：vmlinux-btf-builtin 进固件，
+# vmlinux-btf 真包定义供 workflow 固件后单独编 detached BTF apk。
+for name in vmlinux-btf vmlinux-btf-builtin; do
+  test -f "$DAEUNIVERSE_PKGS_DIR/$name/Makefile"
+done
 # 符号名防漂移：Basic_Core_All / Nftables_Transparent_Proxy 必须还在上游
 # Makefile 里，否则种子里的符号会被 defconfig 静默丢弃、编出没内核的固件。
 for sym in Basic_Core_All Nftables_Transparent_Proxy \
@@ -57,7 +64,7 @@ done
 # feed 里若也有同名包（immortalwrt packages feed 自带 sing-box/xray-core 等），
 # 删符号链接，避免选到 feed 版而非注入的 passwall-packages 版（版本要与
 # PassWall2 上游配套）。只删注入清单 + luci-app-passwall2 本体。
-for name in luci-app-passwall2 $INJECT_PKGS; do
+for name in luci-app-passwall2 $INJECT_PKGS vmlinux-btf vmlinux-btf-builtin; do
   find package/feeds -maxdepth 2 -name "$name" -type l -delete 2>/dev/null || true
 done
 
@@ -113,6 +120,55 @@ for name in $INJECT_PKGS; do
   cp -a "$PASSWALL_PKGS_DIR/$name" "package/passwall2/$name"
 done
 
+mkdir -p package/daeuniverse
+for name in vmlinux-btf vmlinux-btf-builtin; do
+  rm -rf "package/daeuniverse/$name"
+  cp -a "$DAEUNIVERSE_PKGS_DIR/$name" "package/daeuniverse/$name"
+done
+
+# --- 3b. Kernel fragment: ZWRT 默认 config-7.3 没有 DEBUG_INFO_BTF ---
+# 为 NaiLink/dae CO-RE eBPF 补 BTF（与 honk-inbound 版同一套符号清单）。
+# 种子 config 的 CONFIG_KERNEL_* 与这里的 fragment 双写，内核编完后
+# workflow 再查生成 .config。XDP_SOCKETS 是 dae 常用项，一并开。
+set_kernel_symbol() {
+  local file="$1" sym="$2" val="$3"
+  if grep -qE "^(# )?${sym}(=| is not set)" "$file"; then
+    if [ "$val" = "n" ]; then
+      sed -i -E "s@^(# )?${sym}(=.*| is not set)@# ${sym} is not set@" "$file"
+    else
+      sed -i -E "s@^(# )?${sym}(=.*| is not set)@${sym}=${val}@" "$file"
+    fi
+  elif [ "$val" = "n" ]; then
+    echo "# ${sym} is not set" >> "$file"
+  else
+    echo "${sym}=${val}" >> "$file"
+  fi
+}
+shopt -s nullglob
+kernel_configs=(target/linux/zte/config-* target/linux/zte/*/config-*)
+if [ "${#kernel_configs[@]}" -eq 0 ]; then
+  echo "::error::No target/linux/zte/**/config-* found; cannot enable kernel BTF."
+  exit 1
+fi
+for f in "${kernel_configs[@]}"; do
+  [ -f "$f" ] || continue
+  echo "kernel fragment: $f"
+  for sym in CONFIG_BPF CONFIG_BPF_SYSCALL CONFIG_BPF_JIT CONFIG_CGROUP_BPF \
+             CONFIG_NET_SCHED CONFIG_NET_CLS_ACT CONFIG_NET_INGRESS \
+             CONFIG_NET_EGRESS CONFIG_NET_NS CONFIG_BPF_EVENTS \
+             CONFIG_XDP_SOCKETS CONFIG_DEBUG_INFO CONFIG_DEBUG_INFO_BTF \
+             CONFIG_FUNCTION_TRACER CONFIG_DYNAMIC_FTRACE; do
+    set_kernel_symbol "$f" "$sym" y
+  done
+  set_kernel_symbol "$f" CONFIG_DEBUG_INFO_REDUCED n
+done
+grep -H -E '^CONFIG_(DEBUG_INFO|DEBUG_INFO_BTF|BPF|BPF_SYSCALL|BPF_JIT|CGROUP_BPF|XDP_SOCKETS)=' \
+  "${kernel_configs[@]}" || true
+if ! grep -qsx 'CONFIG_DEBUG_INFO_BTF=y' "${kernel_configs[@]}"; then
+  echo "::error::CONFIG_DEBUG_INFO_BTF=y not present in any zte kernel fragment after edit"
+  exit 1
+fi
+
 # haproxy（INCLUDE_Haproxy select）与 lyaml（LUCI_DEPENDS）不在注入清单里，
 # 必须由 feeds 提供；缺了就在这里 fail-fast，别等 defconfig 静默丢符号。
 for name in haproxy lyaml; do
@@ -124,10 +180,11 @@ for name in haproxy lyaml; do
 done
 
 # --- 4. Files overlay: (可选) 关闭 flow offload ---
-# PassWall2 不需要 bpffs/BTF（不像 honk），overlay 只有 flow offload 一项：
+# overlay: bpffs 开机挂载（dae/NaiLink 需要）+ flow offload 关闭。
 # NPU 硬件卸载的流可能绕过 nftables tproxy，透明代理分流失效。
 mkdir -p files
 cp -a "$OVERLAY_DIR/." files/
+chmod +x files/etc/init.d/bpffs 2>/dev/null || true
 if [ "${DISABLE_FLOW_OFFLOAD:-true}" = "true" ]; then
   chmod +x files/etc/uci-defaults/99-passwall2-flow-offload 2>/dev/null || true
   echo "overlay: disable flow_offloading on first boot"
@@ -166,7 +223,12 @@ for sym in \
   CONFIG_PACKAGE_simple-obfs-client \
   CONFIG_PACKAGE_v2ray-plugin \
   CONFIG_PACKAGE_kmod-nft-tproxy \
-  CONFIG_PACKAGE_kmod-nft-socket
+  CONFIG_PACKAGE_kmod-nft-socket \
+  CONFIG_PACKAGE_vmlinux-btf-builtin \
+  CONFIG_PACKAGE_kmod-sched-core \
+  CONFIG_PACKAGE_kmod-sched-bpf \
+  CONFIG_PACKAGE_kmod-veth \
+  CONFIG_KERNEL_DEBUG_INFO_BTF
 do
   if ! grep -qx "${sym}=y" .config; then
     echo "::error::${sym}=y was dropped by defconfig (unmet dependency or wrong feed/profile)."
@@ -183,6 +245,7 @@ for sym in CONFIG_PACKAGE_honk CONFIG_PACKAGE_luci-app-honk \
            CONFIG_PACKAGE_luci-app-passwall2_Iptables_Transparent_Proxy \
            CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Client \
            CONFIG_PACKAGE_luci-app-passwall2_INCLUDE_Shadowsocks_Rust_Server \
+           CONFIG_PACKAGE_vmlinux-btf \
            CONFIG_PACKAGE_shadowsocks-rust-sslocal \
            CONFIG_PACKAGE_shadowsocks-rust-ssserver; do
   if grep -qx "${sym}=y" .config; then
@@ -217,5 +280,5 @@ done
 
 ./scripts/diffconfig.sh > "$META_DIR/diffconfig.txt" || true
 cp .config "$META_DIR/defconfig.config"
-echo "prepare OK: zte_g7615 + zte_g7615v2 + PassWall2 (Xray + sing-box, nftables) selected, ccache enabled"
+echo "prepare OK: zte_g7615 + zte_g7615v2 + PassWall2 (Xray + sing-box, nftables) + kernel BTF/vmlinux-btf-builtin selected, ccache enabled"
 grep -E '^(CONFIG_TARGET_|CONFIG_DEVEL=|CONFIG_CCACHE=|CONFIG_PACKAGE_(luci-app-passwall2|xray-core|sing-box|chinadns-ng|dnsmasq-full)=)' .config
